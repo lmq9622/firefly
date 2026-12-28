@@ -989,13 +989,12 @@ void Program::resolve_pending_batch(std::span<const std::uint32_t> lanes,std::sp
                 // Simplest: commit(0) is invalid; roll back candidate by re-committing 0 tokens via finish_round + abort if cancelled,
                 // or commit token but discard if cancelled. Since terminal==0 and accepted==0 only happens on cancel/output error,
                 // commit(1) then drop output if cancelled keeps internal KV/GDN consistent before lane reset on abort/reuse.
-                state.decoder.commit(1);
+                state.decoder.commit_eager(1);
                 state.decoder.synchronize();
                 if(cancelled[row]){state.finish_round(0,false);abort_lane(lanes[row]);}
                 else{state.decoder.synchronize();state.finish_commit(1,true,false);}
             }else{
-                const auto old_frontier=state.frontier;
-                state.decoder.commit(1);
+                state.decoder.commit_eager(1);
                 if(state.mtp && !terminal[row]){
                     const std::array<std::int32_t,1> tok{state.licensed[0]};
                     // After commit(1), target frontier_ advanced by 1 and last_main_width_ must equal 1 and mtp_frontier_ == old_frontier.

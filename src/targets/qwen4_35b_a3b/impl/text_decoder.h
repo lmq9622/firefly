@@ -146,6 +146,7 @@ public:
         std::span<const VerifierAlignment> alignments={});
     void enqueue_external_commit(int accepted,const std::function<void()>& append);
     void commit(int accepted,const std::function<void()>& append={});
+    void commit_eager(int accepted);
     // Native MTP uses target HC[p] and embedding(token[p+1]) at position p.
     // Teacher-forced prompt blocks consume the preceding main block's complete
     // HC image. The final shifted ID is the already sampled target token.
