@@ -791,6 +791,63 @@ runtime::BatchedGeneratedRound Program::decode_batch(std::span<const std::uint32
             lanes_[i]->proposal_elapsed=share;
         }
     }
+    // TP1/TP2 multi-lane column-concatenated target decode: when >=2 lanes are
+    // decoding together and none requires multi-token MTP/DF2 draft proposals,
+    // execute one batched target forward over T=C rows instead of C serial
+    // model passes. Falls back to the per-lane loop for C=1, mixed boundaries
+    // or forced tokens.
+    bool concat=false;
+    if(!packed && lanes_[0]->options.tp!=4 && lanes.size()>=2){
+        std::array<TextDecoder*,8> decoders{};
+        std::array<int,8> anchors{};
+        concat=true;
+        for(std::size_t i=0;i<lanes.size();++i){
+            auto& st=*lanes_[lanes[i]];
+            if(!st.active || st.pending || st.prefill_pending || st.capture_logits ||
+               budgets[i].forced_token>=0 || budgets[i].generated_tokens_remaining<1 ||
+               st.limit-st.frontier<3){concat=false;break;}
+            // Use batched non-draft forward when lane is non-MTP or when we use the
+            // 1-token non-snapshot candidate path + per-lane MTP realignment.
+            decoders[i]=&st.decoder;
+            anchors[i]=st.anchor;
+        }
+        if(concat){
+            std::vector<std::int32_t> input_ids;
+            input_ids.reserve(lanes.size());
+            for(std::size_t i=0;i<lanes.size();++i)input_ids.push_back(anchors[i]);
+            if(TextDecoder::can_verify_concat_batch(decoders,lanes.size())){
+                const auto started=Clock::now();
+                TextDecoder::verify_concat_batch(decoders,lanes.size(),input_ids);
+                concat_pending_=true;
+                for(std::size_t row=0;row<lanes.size();++row){
+                    auto& state=*lanes_[lanes[row]];
+                    state.pending_drafts=0;
+                    if(state.host_config.temperature<=0 && budgets[row].forced_token<0){
+                        // Greedy: take this lane's single candidate column from lane logits
+                        auto ids=state.decoder.greedy_ids();
+                        TokenId tok=ids.back();
+                        state.licensed={tok};
+                        state.accepted_drafts=0;
+                    }else{
+                        TokenId forced=budgets[row].forced_token;
+                        TokenId tok=state.sample(state.frontier+1,ops::kSamplePurposeDecode,forced);
+                        state.licensed={tok};
+                        state.accepted_drafts=0;
+                    }
+                    state.complete_decode();
+                    pending_lanes_[row]=lanes[row];
+                    counts_[row]=state.licensed.size();
+                    std::copy(state.licensed.begin(),state.licensed.end(),tokens_.begin()+row*stride);
+                }
+                packed_pending_=false;
+                pending_count_=lanes.size();
+                (void)started;
+                return {std::span(tokens_).first(lanes.size()*stride),std::span(counts_).first(lanes.size()),stride};
+            }
+        }
+    }
+    concat_pending_=false;
+
     for(std::size_t row=0;row<lanes.size();++row){
         auto& state=*lanes_.at(lanes[row]);
         if(!packed)state.decode(budgets[row]);
@@ -921,6 +978,35 @@ void Program::resolve_pending_batch(std::span<const std::uint32_t> lanes,std::sp
             state.finish_commit(accepted[i],terminal[i],true);
         }
         pending_count_=0;
+        return;
+    }
+    if(concat_pending_){
+        for(std::size_t row=0;row<lanes.size();++row){
+            auto& state=*lanes_[lanes[row]];
+            state.decode_begin=Clock::now()-state.proposal_elapsed;
+            if(cancelled[row] || accepted[row]==0){
+                // Target KV/GDN candidate records for 1 token: commit nothing and reset frontier by abort?
+                // Simplest: commit(0) is invalid; roll back candidate by re-committing 0 tokens via finish_round + abort if cancelled,
+                // or commit token but discard if cancelled. Since terminal==0 and accepted==0 only happens on cancel/output error,
+                // commit(1) then drop output if cancelled keeps internal KV/GDN consistent before lane reset on abort/reuse.
+                state.decoder.commit(1);
+                state.decoder.synchronize();
+                if(cancelled[row]){state.finish_round(0,false);abort_lane(lanes[row]);}
+                else{state.decoder.synchronize();state.finish_commit(1,true,false);}
+            }else{
+                const auto old_frontier=state.frontier;
+                state.decoder.commit(1);
+                if(state.mtp && !terminal[row]){
+                    const std::array<std::int32_t,1> tok{state.licensed[0]};
+                    // After commit(1), target frontier_ advanced by 1 and last_main_width_ must equal 1 and mtp_frontier_ == old_frontier.
+                    // TextDecoder::commit does not change last_main_width_; verify prefill_mtp contract below.
+                    state.decoder.realign_mtp_after_step(tok.data());
+                }
+                state.finish_commit(accepted[row],terminal[row],false);
+            }
+        }
+        pending_count_=0;
+        concat_pending_=false;
         return;
     }
     for(std::size_t row=0;row<lanes.size();++row){

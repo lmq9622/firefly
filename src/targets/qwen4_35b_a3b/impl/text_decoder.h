@@ -107,6 +107,17 @@ public:
     bool can_pack_mtp4()const noexcept;
     static std::array<SpeculativeVerification,8> verify_mtp4_batch(
         const std::array<TextDecoder*,8>& lanes,const std::array<int,8>& anchors);
+    // TP1/TP2 batched decode across C independent lanes (C=2..8).
+    // Executes one column-concatenated target forward of T=C tokens for batched
+    // dense projections, MoE experts, TP collectives and LM head, keeping KV pages,
+    // GDN recurrence, PLE and indexer histories lane-private. Leaves each lane
+    // with pending_=1 so ordinary per-lane commit(1) / prefill_mtp commits state.
+    static bool can_verify_concat_batch(const std::array<TextDecoder*,8>& lanes,std::size_t count)noexcept;
+    static void verify_concat_batch(const std::array<TextDecoder*,8>& lanes,std::size_t count,
+                                    std::span<const std::int32_t> input_ids);
+    // Realign native MTP draft to frontier_ after a completed non-snapshot commit(1)
+    // of one accepted token `token` (target_hidden[:,0] already belongs to that token's input position).
+    void realign_mtp_after_step(const std::int32_t* token);
     bool can_pack_external()const noexcept;
     bool dense_external_block()const noexcept;
     static std::array<SpeculativeVerification,8> verify_external_batch(

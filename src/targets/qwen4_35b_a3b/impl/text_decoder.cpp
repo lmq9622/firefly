@@ -94,10 +94,14 @@ int index_score_capacity(int capacity,int chunk){
     return static_cast<int>(std::min(index_score_budget,static_cast<std::size_t>((capacity+3)/4)*index_query_capacity(chunk)));
 }
 Tensor matrix(const Tensor& storage,int rows,int tokens){return Tensor(storage.data,storage.dtype,{rows,tokens});}
+Tensor matrix(const DeviceBuffer& storage,int rows,int tokens){return Tensor(storage.p,DType::FP16,{rows,tokens});}
 Tensor columns(const Tensor& source,int first,int count){
     return Tensor(static_cast<std::byte*>(source.data)+source.nb[1]*first,source.dtype,{source.ne[0],count});
 }
-void copy(const Tensor& source,Tensor& destination,cudaStream_t stream){
+struct TensorRef : Tensor {
+    TensorRef(Tensor v):Tensor(v){}
+};
+void copy(const Tensor& source,Tensor destination,cudaStream_t stream){
     if(source.dtype!=destination.dtype || source.numel()!=destination.numel())throw std::logic_error("Qwen4 state copy extents disagree");
     CUDA_CHECK(cudaMemcpyAsync(destination.data,source.data,source.bytes(),cudaMemcpyDeviceToDevice,stream));
 }
@@ -2539,6 +2543,298 @@ public:
         throw std::invalid_argument("BF16 bound vocabulary requires SM70");
 #endif
     }
+    // Batched candidate forward over C independent lanes (C=2..8).
+    // Uses lane-0's activation buffers b.residual/b.mixed/b.branch of shape [rows, C]
+    // for batched HC mixes, Q/K/V/out and GDN projections, MoE and LM head.
+    // Per-lane attention, GDN recurrence and PLE conv write into each lane's own
+    // private KV pages, GDN snapshot slots, PLE records and index records.
+    void concat_forward(const std::array<Impl*,8>& lanes,int count,const std::int32_t* input_ids){
+        const int C=count;
+        const int qh=16/ranks_,kvh=ranks_==1?2:1,gh=32/ranks_,ch=8192/ranks_;
+        const bool hcx=lanes[0]->hcx_request_;
+        const bool sum_hc=hcx || (fast_decode_ && packet_graphs_ && C<=6);
+        if(!concat_bufs_ready_){
+            for(int r=0;r<ranks_;++r){
+                set(r);
+                auto fb=[&](int rows){return std::make_unique<DeviceBuffer>(std::size_t(rows)*8*2);};
+                cb_res_[r]=fb(8192);
+                cb_inj_[r]=fb(4);
+                cb_mixed_[r]=fb(2048);
+                cb_branch_[r]=fb(2048);
+                cb_col2048_[r]=fb(2048);
+                cb_gn_[r]=fb(128*gh);
+                cb_rows_[r]=std::make_unique<DeviceBuffer>(16*8*8);
+            }
+            concat_bufs_ready_=true;
+        }
+
+        for(int r=0;r<ranks_;++r){
+            set(r);
+            auto& rank=lanes[0]->rank_[r];
+            auto& b=rank.b;
+            const auto stream=execution_.dev[r]->stream;
+            CUDA_CHECK(cudaMemcpyAsync(b.ids.data,input_ids,C*sizeof(std::int32_t),cudaMemcpyHostToDevice,stream));
+            Tensor ids=Tensor(b.ids.data,DType::I32,{C,1});
+            Tensor emb=matrix(b.embedding,2048,C);
+            Tensor res_full=matrix(*cb_res_[r],8192,C);
+            ops::embedding(ids,rank.weights.embedding,emb,stream);
+            Tensor res4=res_full.view({2048,4,C});
+            for(int st=0;st<4;++st){
+                Tensor dst(static_cast<std::byte*>(res4.data)+std::size_t(st)*res4.nb[1],res4.dtype,{2048,C});
+                copy(emb,dst,stream);
+            }
+            for(int i=0;i<C;++i){
+                Tensor dst(static_cast<std::byte*>(cb_inj_[r]->p)+std::size_t(i)*8,b.injection.dtype,{4,1});
+                Tensor src(Tensor(lanes[i]->rank_[r].b.injection.data,b.injection.dtype,{4,1}));
+                copy(src,dst,stream);
+            }
+        }
+
+        // HC mix on cb_res_ -> b.mixed using cb_inj_ for both previous and next injection (kernel reads prior first).
+        auto run_hc=[&](int lidx,HcStage stage,bool add_branch){
+            for(int r=0;r<ranks_;++r){
+                set(r);
+                auto& b=lanes[0]->rank_[r].b;
+                void* sr=b.residual.data;
+                void* si=b.injection.data;
+                b.residual.data=cb_res_[r]->p;
+                b.injection.data=cb_inj_[r]->p;
+                if(hcx){
+                    lanes[0]->hcx_mix(C,stage,lidx,(stage==HcStage::Moe && lidx<=1),0,false,false);
+                }else{
+                    lanes[0]->mix_hc(C,stage,lidx,add_branch,false,false);
+                }
+                b.residual.data=sr;
+                b.injection.data=si;
+            }
+        };
+        auto reduce_branch_c=[&](){
+            std::array<Tensor,4> partial,staging;
+            for(int r=0;r<ranks_;++r){
+                partial[r]=matrix(lanes[0]->rank_[r].b.branch,2048,C);
+                staging[r]=matrix(lanes[0]->rank_[r].b.staging,2048,C);
+            }
+            ops::allreduce_sum(std::span(partial).first(ranks_),std::span(staging).first(ranks_),execution_,*lanes[0]->events_);
+        };
+
+        // Stage per-lane GDN slot indices for snapshot ops
+        for(int i=0;i<C;++i){
+            auto* ld=lanes[i];
+            int gi_v=ld->active_gdn_slot_,gb_v=ld->next_gdn_base_;
+            for(int r=0;r<ld->ranks_;++r){
+                set(r);
+                const auto stream=execution_.dev[r]->stream;
+                CUDA_CHECK(cudaMemcpyAsync(ld->rank_[r].b.gdn_initial.data,&gi_v,4,cudaMemcpyHostToDevice,stream));
+                CUDA_CHECK(cudaMemcpyAsync(ld->rank_[r].b.gdn_base.data,&gb_v,4,cudaMemcpyHostToDevice,stream));
+            }
+        }
+
+        int gi=0,ai=0;
+        for(int layer=0;layer<40;++layer){
+            const bool qsa=Config::is_qsa(layer);
+            if(layer==1){
+                for(int r=0;r<ranks_;++r){
+                    set(r);
+                    auto& rank=lanes[0]->rank_[r];
+                    auto& b=rank.b;
+                    const auto& pw=rank.weights.ple;
+                    const auto stream=execution_.dev[r]->stream;
+                    auto& ws=*rank.workspace;
+                    auto scope=ws.scope();
+                    Tensor pe=ws.alloc(b.embedding.dtype,{2048,C});
+                    Tensor pk=ws.alloc(b.embedding.dtype,{8192,C});
+                    Tensor pv=ws.alloc(b.embedding.dtype,{2048,C});
+                    Tensor pn=ws.alloc(b.embedding.dtype,{8192,C});
+                    Tensor pq=ws.alloc(b.embedding.dtype,{8192,C});
+                    Tensor pg=ws.alloc(b.embedding.dtype,{8192,C});
+                    Tensor pr=ws.alloc(b.embedding.dtype,{8192,C});
+                    for(int i=0;i<C;++i){
+                        auto* ld=lanes[i];
+                        Tensor id_col(static_cast<int*>(b.ids.data)+i,DType::I32,{1,1});
+                        Tensor nrow(static_cast<std::byte*>(cb_rows_[r]->p)+std::size_t(i)*16*8,DType::I64,{16,1});
+                        Tensor pe_col=columns(pe,i,1);
+                        ops::ngram_hash_rows(id_col,ld->rank_[r].b.history,pw.hash,248044,nrow,stream);
+                        ops::lexical_embedding(ld->rank_[r].b.pointers,Config::ple_shard_rows,pw.multiplier,nrow,pe_col,stream);
+                    }
+                    ops::linear(pe,pw.key,pk,ops::LinearPolicy::A16Only,ws,stream);
+                    ops::linear(pe,pw.value,pv,ops::LinearPolicy::A16Only,ws,stream);
+                    Tensor tmp=matrix(b.temporary,2048,C),nrm=matrix(b.normalized,2048,C);
+                    normalize_streams(pk,pw.norm_key,pn,tmp,nrm,stream);
+                    Tensor res_c=matrix(*cb_res_[r],8192,C);
+                    normalize_streams(res_c,pw.norm_query,pq,tmp,nrm,stream);
+                    Tensor pn4=pn.view({2048,4,C}),pq4=pq.view({2048,4,C}),pg4=pg.view({2048,4,C});
+                    ops::lexical_gate(pn4,pq4,pv,pg4,stream);
+                    normalize_streams(pg,pw.norm_conv,pr,tmp,nrm,stream);
+                    for(int i=0;i<C;++i){
+                        auto* ld=lanes[i];
+                        Tensor pr_col=columns(pr,i,1);
+                        Tensor pg_col=columns(pg,i,1);
+                        Tensor conv_out=ws.alloc(b.embedding.dtype,{8192,1});
+                        ops::lexical_dilated_conv(pr_col,ld->rank_[r].b.ple_history,pw.conv,pg_col,conv_out,stream);
+                        Tensor res_col=columns(matrix(*cb_res_[r],8192,C),i,1);
+                        ops::residual_add(conv_out,res_col,stream);
+                        Tensor lane_rec=matrix(ld->rank_[r].b.ple_records,8192,1);
+                        copy(pr_col,lane_rec,stream);
+                    }
+                }
+            }
+            if(layer<=1)run_hc(layer,HcStage::Attention,false);
+
+            if(qsa){
+                for(int r=0;r<ranks_;++r){
+                    set(r);
+                    auto& rank=lanes[0]->rank_[r];
+                    auto& b=rank.b;
+                    const auto& w=rank.weights.layers[layer].attention;
+                    const auto stream=execution_.dev[r]->stream;
+                    Tensor mix=matrix(b.mixed,2048,C);
+                    Tensor qp=matrix(b.projection,512*qh,C),kf=matrix(b.k,256*kvh,C),vf=matrix(b.v,256*kvh,C),iqk=matrix(b.index_projection,640,C);
+                    project(rank,mix,w.q,qp,stream);
+                    project(rank,mix,w.k,kf,stream);
+                    project(rank,mix,w.v,vf,stream);
+                    project(rank,mix,w.index_qk,iqk,stream);
+                }
+                for(int i=0;i<C;++i){
+                    auto* ld=lanes[i];
+                    for(int r=0;r<ranks_;++r){
+                        set(r);
+                        auto& lb=ld->rank_[r].b;
+                        auto& lr=lanes[0]->rank_[r].b;
+                        const auto stream=execution_.dev[r]->stream;
+                        Tensor dst_pr=matrix(lb.projection,512*qh,1),src_pr=columns(matrix(lr.projection,512*qh,C),i,1);
+                        Tensor dst_k=matrix(lb.k,256*kvh,1),src_k=columns(matrix(lr.k,256*kvh,C),i,1);
+                        Tensor dst_v=matrix(lb.v,256*kvh,1),src_v=columns(matrix(lr.v,256*kvh,C),i,1);
+                        Tensor dst_iq=matrix(lb.index_projection,640,1),src_iq=columns(matrix(lr.index_projection,640,C),i,1);
+                        copy(src_pr,dst_pr,stream);
+                        copy(src_k,dst_k,stream);
+                        copy(src_v,dst_v,stream);
+                        copy(src_iq,dst_iq,stream);
+                        int pos=ld->frontier_;
+                        CUDA_CHECK(cudaMemcpyAsync(lb.positions.data,&pos,4,cudaMemcpyHostToDevice,stream));
+                        ops::fill_i32_positions(lb.accepted,1,stream);
+                        ld->attention(ld->rank_[r],ai,ld->rank_[r].weights.layers[layer].attention,1,pos,true,0,stream,
+                            ProposalHistory::None,true,false,LongSelection::Fresh,false,0,
+                            nullptr,nullptr,true,nullptr,nullptr,nullptr,0);
+                        // attended context is stored in lb.conv (256*qh rows)
+                        Tensor src_ctx=matrix(lb.conv,256*qh,1);
+                        Tensor dst_ctx=columns(matrix(*cb_col2048_[r],2048,C),i,1);
+                        copy(src_ctx,dst_ctx,stream);
+                    }
+                }
+                for(int r=0;r<ranks_;++r){
+                    set(r);
+                    auto& lr=lanes[0]->rank_[r];
+                    Tensor att_in=matrix(*cb_col2048_[r],2048,C),att_br=matrix(lr.b.branch,2048,C);
+                    project(lr,att_in,lr.weights.layers[layer].attention.out,att_br,execution_.dev[r]->stream);
+                }
+            }else{
+                for(int r=0;r<ranks_;++r){
+                    set(r);
+                    auto& rank=lanes[0]->rank_[r];
+                    auto& b=rank.b;
+                    const auto& w=rank.weights.layers[layer].gdn;
+                    const auto stream=execution_.dev[r]->stream;
+                    Tensor mix=matrix(b.mixed,2048,C);
+                    Tensor gp=matrix(b.projection,ch,C),gz=matrix(b.z,128*gh,C),ga=matrix(b.a,gh,C),gb=matrix(b.b,gh,C);
+                    project(rank,mix,w.qkv,gp,stream);
+                    project(rank,mix,w.z,gz,stream);
+                    project(rank,mix,w.a,ga,stream);
+                    project(rank,mix,w.b,gb,stream);
+                    for(int i=0;i<C;++i){
+                        auto& lb=lanes[i]->rank_[r].b;
+                        Tensor t1=columns(gp,i,1),d1=matrix(lb.projection,ch,1);
+                        Tensor t2=columns(gz,i,1),d2=matrix(lb.z,128*gh,1);
+                        Tensor t3=columns(ga,i,1),d3=matrix(lb.a,gh,1);
+                        Tensor t4=columns(gb,i,1),d4=matrix(lb.b,gh,1);
+                        copy(t1,d1,stream);copy(t2,d2,stream);copy(t3,d3,stream);copy(t4,d4,stream);
+                    }
+                }
+                for(int i=0;i<C;++i){
+                    auto* ld=lanes[i];
+                    for(int r=0;r<ranks_;++r){
+                        set(r);
+                        auto& rk=ld->rank_[r];
+                        auto& lb=rk.b;
+                        const auto& w=rk.weights.layers[layer].gdn;
+                        const auto stream=execution_.dev[r]->stream;
+                        Tensor a1=matrix(lb.a,gh,1),b1=matrix(lb.b,gh,1),g1=matrix(lb.g,gh,1),beta1=matrix(lb.beta,gh,1);
+                        ops::gdn_gating(a1,b1,w.alog,w.dt,g1,beta1,stream);
+                        Tensor proj1=matrix(lb.projection,ch,1),conv1=matrix(lb.conv,ch,1);
+                        ops::causal_conv1d_silu_snapshot(proj1,w.conv,lb.gdn[gi].convolution,Tensor{},lb.gdn_initial,lb.gdn_base,conv1,stream);
+                        Tensor q1=matrix(lb.q,128*qh,1),k1=matrix(lb.k,128*qh,1),v1=matrix(lb.v,128*gh,1);
+                        ops::extract_rows(conv1,0,q1,stream);
+                        ops::extract_rows(conv1,128*qh,k1,stream);
+                        ops::extract_rows(conv1,256*qh,v1,stream);
+                        Tensor q3=Tensor(lb.q.data,lb.q.dtype,{128,qh,1}),k3=Tensor(lb.k.data,lb.k.dtype,{128,qh,1}),v3=Tensor(lb.v.data,lb.v.dtype,{128,gh,1});
+                        Tensor readout=Tensor(lb.readout.data,lb.readout.dtype,{128,gh,1});
+                        Tensor empty;
+                        ops::gated_delta_net_snapshot(q3,k3,v3,g1,beta1,.08838834764831845F,true,lb.gdn[gi].recurrence,empty,lb.gdn_initial,lb.gdn_base,readout,stream);
+                        Tensor gate3=Tensor(lb.z.data,lb.z.dtype,{128,gh,1}),norm3=Tensor(lb.norm.data,lb.norm.dtype,{128,gh,1});
+                        ops::gated_rmsnorm(readout,w.norm,gate3,Config::eps,ops::GatedNormActivation::Sigmoid,norm3,stream);
+                        Tensor src_n=Tensor(lb.norm.data,lb.norm.dtype,{128*gh,1});
+                        Tensor dst_n=columns(matrix(*cb_gn_[r],128*gh,C),i,1);
+                        copy(src_n,dst_n,stream);
+                    }
+                }
+                for(int r=0;r<ranks_;++r){
+                    set(r);
+                    auto& lr=lanes[0]->rank_[r];
+                    Tensor gn_in=matrix(*cb_gn_[r],128*gh,C),gdn_br=matrix(lr.b.branch,2048,C);
+                    project(lr,gn_in,lr.weights.layers[layer].gdn.out,gdn_br,execution_.dev[r]->stream);
+                }
+            }
+
+            if(!sum_hc)reduce_branch_c();
+            run_hc(layer,HcStage::Moe,true);
+
+            for(int r=0;r<ranks_;++r){
+                set(r);
+                auto& rank=lanes[0]->rank_[r];
+                auto& b=rank.b;
+                Tensor mix=matrix(b.mixed,2048,C),br=matrix(b.branch,2048,C);
+                ops::sparse_moe(mix,rank.weights.layers[layer].moe,br,*rank.workspace,execution_.dev[r]->stream,fast_decode_,b.moe_control_counter);
+            }
+            if(!sum_hc || layer==0)reduce_branch_c();
+
+            if(layer==0){
+                for(int r=0;r<ranks_;++r){
+                    set(r);
+                    auto& b=lanes[0]->rank_[r].b;
+                    Tensor res4=matrix(*cb_res_[r],8192,C).view({2048,4,C});
+                    Tensor br=matrix(b.branch,2048,C),inj=matrix(*cb_inj_[r],4,C);
+                    if(hcx)ops::gated_residual_add_w16(br,inj,res4.view({8192,C}),execution_.dev[r]->stream);
+                    else ops::gated_residual_add(br,inj,res4,execution_.dev[r]->stream);
+                }
+            }
+            if(layer==39){
+                if(hcx)run_hc(0,HcStage::Final,false);
+                else run_hc(0,HcStage::Final,true);
+            }else{
+                run_hc(layer+1,HcStage::Attention,false);
+            }
+            if(qsa)++ai;else ++gi;
+        }
+
+        // Batched LM head over T=C columns -> each lane's own b.logits and b.target_hidden and b.ids[0]
+        for(int r=0;r<ranks_;++r){
+            set(r);
+            auto& lr=lanes[0]->rank_[r];
+            auto& b=lr.b;
+            const auto stream=execution_.dev[r]->stream;
+            Tensor logits_all=Tensor(b.logits.data,b.logits.dtype,{248320/ranks_,C});
+            Tensor last_mix=matrix(*cb_mixed_[r],2048,C);
+            vocabulary(lr,last_mix,nullptr,logits_all,stream);
+            for(int i=0;i<C;++i){
+                auto* ld=lanes[i];
+                Tensor src_l=columns(logits_all,i,1),dst_l=matrix(ld->rank_[r].b.logits,248320/ranks_,1);
+                copy(src_l,dst_l,stream);
+                Tensor src_h=columns(matrix(*cb_res_[r],8192,C),i,1),dst_h=matrix(ld->rank_[r].b.target_hidden,8192,1);
+                copy(src_h,dst_h,stream);
+                CUDA_CHECK(cudaMemcpyAsync(ld->rank_[r].b.ids.data,&input_ids[i],4,cudaMemcpyHostToDevice,stream));
+            }
+        }
+    }
+
     void main_body(int tokens,int start,bool snapshots,bool device_candidates=false,bool overlap_verifier=false,
                    LongSelection selection=LongSelection::Fresh,bool record_state=false){
         // PLE consumes the complete layer-zero carrier. Thereafter each wide
@@ -3351,6 +3647,8 @@ public:
     int resident_prefix_frontier_=0;
     bool mtp_=false,pending_gdn_record_=false;
     int mtp_frontier_=0,draft_checkpoint_=-1,last_main_width_=0;
+    bool concat_bufs_ready_=false;
+    std::unique_ptr<DeviceBuffer> cb_res_[4],cb_inj_[4],cb_mixed_[4],cb_branch_[4],cb_col2048_[4],cb_8192_[4],cb_gn_[4],cb_rows_[4];
     DecoderMemory memory_;
     std::array<Rank,4> rank_;
     std::unique_ptr<ops::PeerEvents> events_;
@@ -3458,6 +3756,47 @@ void TextDecoder::restore_prefix_checkpoint(int frontier,std::span<const std::by
 void TextDecoder::restore_prefix_draft(std::span<const std::byte> image){impl_->restore_prefix_draft(image);}
 void TextDecoder::set_proposal_vocabulary(std::span<const std::int32_t> ids){impl_->set_proposal_vocabulary(ids);}
 void TextDecoder::prefill(std::span<const std::int32_t> ids,int start){impl_->run(ids,start,false);}
+
+bool TextDecoder::can_verify_concat_batch(const std::array<TextDecoder*,8>& lanes,std::size_t count)noexcept{
+    if(count<2 || count>8 || !lanes[0])return false;
+    const auto& lead=*lanes[0]->impl_;
+    if(lead.ranks_>2 || !lead.fast_decode_ || lead.ram_kv_.gpu_tokens || lead.vision_max_tokens_ || lead.dflash_resources_)
+        return false;
+    for(std::size_t i=0;i<count;++i){
+        if(!lanes[i])return false;
+        const auto& d=*lanes[i]->impl_;
+        if(d.ranks_!=lead.ranks_ || d.fast_decode_!=lead.fast_decode_ || d.chunk_<static_cast<int>(count) ||
+           d.capacity_<=1 || d.observer_ || d.vision_active_ || d.ram_kv_.gpu_tokens || d.dflash_resources_ ||
+           d.pending_ || d.draft_checkpoint_>=0 || d.hcx_request_!=lead.hcx_request_ ||
+           d.frontier_+2>=d.capacity_ || (d.mtp_ && d.mtp_frontier_!=d.frontier_))
+            return false;
+    }
+    return true;
+}
+
+void TextDecoder::verify_concat_batch(const std::array<TextDecoder*,8>& lanes,std::size_t count,
+                                      std::span<const std::int32_t> input_ids){
+    if(!can_verify_concat_batch(lanes,count) || input_ids.size()!=count)
+        throw std::invalid_argument("invalid Qwen4 concatenated batch verify request");
+    for(int i=0;i<static_cast<int>(count);++i){
+        if(input_ids[i]<0 || input_ids[i]>=Config::vocabulary)
+            throw std::invalid_argument("concatenated input token outside vocabulary");
+    }
+    auto& lead=*lanes[0]->impl_;
+    std::array<TextDecoder::Impl*,8> impls{};
+    for(std::size_t i=0;i<8;++i)impls[i]=lanes[i]?lanes[i]->impl_.get():nullptr;
+    lead.concat_forward(impls,count,input_ids.data());
+    lead.sync();
+    for(std::size_t i=0;i<count;++i){
+        auto* d=lanes[i]->impl_.get();
+        d->pending_=1;
+        d->pending_gdn_record_=false;
+        d->last_main_width_=1;
+        d->external_feature_tokens_=0;
+        d->aligned_logits_=false;
+    }
+}
+
 void TextDecoder::verify(std::span<const std::int32_t> ids,int start){impl_->run(ids,start,true);}
 bool TextDecoder::dense_external_block()const noexcept{
     return impl_->fully_dense_short_qsa(8,impl_->frontier_);
@@ -3711,6 +4050,17 @@ void TextDecoder::enqueue_external_commit(int accepted,const std::function<void(
 }
 void TextDecoder::commit(int accepted,const std::function<void()>& append){impl_->commit(accepted,append);}
 void TextDecoder::prefill_mtp(std::span<const std::int32_t> ids,int start){impl_->prefill_mtp(ids,start);}
+void TextDecoder::realign_mtp_after_step(const std::int32_t* token){
+    auto& d=*impl_;
+    if(!d.mtp_)return;
+    // Contract of prefill_mtp: pending_==0, draft_checkpoint_<0, start==mtp_frontier_,
+    // ids.size()==last_main_width_, start+ids.size()==frontier_.
+    const int start=d.mtp_frontier_;
+    d.last_main_width_=1;d.draft_checkpoint_=-1;d.pending_=0;
+    if(d.frontier_!=start+1)throw std::logic_error("concatenated MTP realignment frontier mismatch");
+    const std::array<std::int32_t,1> ids{token[0]};
+    d.run_mtp(ids,start,false);
+}
 void TextDecoder::begin_mtp_drafts(){impl_->begin_drafts();}
 void TextDecoder::draft_mtp(std::int32_t token){impl_->draft(token);}
 SpeculativeVerification TextDecoder::propose_and_verify(std::int32_t anchor,int drafts,bool allow_bonus_omission){
