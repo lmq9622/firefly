@@ -107,17 +107,20 @@ public:
     bool can_pack_mtp4()const noexcept;
     static std::array<SpeculativeVerification,8> verify_mtp4_batch(
         const std::array<TextDecoder*,8>& lanes,const std::array<int,8>& anchors);
-    // TP1/TP2 batched decode across C independent lanes (C=2..8).
-    // Executes one column-concatenated target forward of T=C tokens for batched
-    // dense projections, MoE experts, TP collectives and LM head, keeping KV pages,
-    // GDN recurrence, PLE and indexer histories lane-private. Leaves each lane
-    // with pending_=1 so ordinary per-lane commit(1) / prefill_mtp commits state.
-    static bool can_verify_concat_batch(const std::array<TextDecoder*,8>& lanes,std::size_t count)noexcept;
-    static void verify_concat_batch(const std::array<TextDecoder*,8>& lanes,std::size_t count,
-                                    std::span<const std::int32_t> input_ids);
-    // Realign native MTP draft to frontier_ after a completed non-snapshot commit(1)
-    // of one accepted token `token` (target_hidden[:,0] already belongs to that token's input position).
-    void realign_mtp_after_step(const std::int32_t* token);
+    // TP2 CUDA-Graph packed MTP4 multi-lane decode: `count` lanes (2..4) each
+    // propose 4 drafts and verify [anchor, draft1..4] at per-lane width W=5 with
+    // lane-private KV pages, GDN recurrence slots, PLE histories, hyper-connection
+    // streams and indexer states. MoE is batched over all C*5 rows (draft MoE
+    // stays per lane at T=1) inside captured CUDA Graphs; attention/HC/GDN and
+    // the LM head run per lane within native T bounds (volta_w8_head T<=8).
+    struct VerifierAlignment;
+    bool can_pack_tp2_mtp4() const noexcept;
+    static bool can_verify_tp2_mtp4_batch(const std::array<TextDecoder*,8>& lanes,std::size_t count) noexcept;
+    static std::array<SpeculativeVerification,8> verify_tp2_mtp4_batch(
+        const std::array<TextDecoder*,8>& lanes,std::size_t count,
+        const std::array<std::int32_t,8>& anchors);
+    static void commit_tp2_mtp4_batch(const std::array<TextDecoder*,8>& lanes,std::size_t count,
+        const std::array<int,8>& counts,std::span<const VerifierAlignment> alignments);
     bool can_pack_external()const noexcept;
     bool dense_external_block()const noexcept;
     static std::array<SpeculativeVerification,8> verify_external_batch(
@@ -146,7 +149,6 @@ public:
         std::span<const VerifierAlignment> alignments={});
     void enqueue_external_commit(int accepted,const std::function<void()>& append);
     void commit(int accepted,const std::function<void()>& append={});
-    void commit_eager(int accepted);
     // Native MTP uses target HC[p] and embedding(token[p+1]) at position p.
     // Teacher-forced prompt blocks consume the preceding main block's complete
     // HC image. The final shifted ID is the already sampled target token.

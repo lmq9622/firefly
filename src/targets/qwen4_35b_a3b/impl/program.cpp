@@ -791,62 +791,48 @@ runtime::BatchedGeneratedRound Program::decode_batch(std::span<const std::uint32
             lanes_[i]->proposal_elapsed=share;
         }
     }
-    // TP1/TP2 multi-lane column-concatenated target decode: when >=2 lanes are
-    // decoding together and none requires multi-token MTP/DF2 draft proposals,
-    // execute one batched target forward over T=C rows instead of C serial
-    // model passes. Falls back to the per-lane loop for C=1, mixed boundaries
-    // or forced tokens.
-    bool concat=false;
-    if(!packed && lanes_[0]->options.tp!=4 && lanes.size()>=2){
+    // TP2 CUDA-Graph packed MTP4 multi-lane decode: 2..4 aligned HCX W16 MTP4
+    // lanes each propose 4 drafts and verify width 5 in captured graphs with
+    // lane-private KV/GDN/PLE/HC/indexer state and batched MoE. Lanes that do
+    // not qualify (including non-MTP C>1 and C==1) use the native per-lane loop.
+    tp2_mtp4_pending_=false;
+    if(!packed && lanes_[0]->options.tp!=4 && lanes.size()>=2 && lanes.size()<=4){
         std::array<TextDecoder*,8> decoders{};
-        std::array<int,8> anchors{};
-        concat=true;
+        std::array<std::int32_t,8> anchors{};
+        bool eligible=true;
         for(std::size_t i=0;i<lanes.size();++i){
             auto& st=*lanes_[lanes[i]];
-            if(!st.active || st.pending || st.prefill_pending || st.capture_logits ||
-               budgets[i].forced_token>=0 || budgets[i].generated_tokens_remaining<1 ||
-               st.limit-st.frontier<3){concat=false;break;}
-            // Use batched non-draft forward when lane is non-MTP or when we use the
-            // 1-token non-snapshot candidate path + per-lane MTP realignment.
-            decoders[i]=&st.decoder;
-            anchors[i]=st.anchor;
-        }
-        if(concat){
-            std::vector<std::int32_t> input_ids;
-            input_ids.reserve(lanes.size());
-            for(std::size_t i=0;i<lanes.size();++i)input_ids.push_back(anchors[i]);
-            if(TextDecoder::can_verify_concat_batch(decoders,lanes.size())){
-                const auto started=Clock::now();
-                TextDecoder::verify_concat_batch(decoders,lanes.size(),input_ids);
-                concat_pending_=true;
-                for(std::size_t row=0;row<lanes.size();++row){
-                    auto& state=*lanes_[lanes[row]];
-                    state.pending_drafts=0;
-                    if(state.host_config.temperature<=0 && budgets[row].forced_token<0){
-                        // Greedy: take this lane's single candidate column from lane logits
-                        auto ids=state.decoder.greedy_ids();
-                        TokenId tok=ids.back();
-                        state.licensed={tok};
-                        state.accepted_drafts=0;
-                    }else{
-                        TokenId forced=budgets[row].forced_token;
-                        TokenId tok=state.sample(state.frontier+1,ops::kSamplePurposeDecode,forced);
-                        state.licensed={tok};
-                        state.accepted_drafts=0;
-                    }
-                    state.complete_decode();
-                    pending_lanes_[row]=lanes[row];
-                    counts_[row]=state.licensed.size();
-                    std::copy(state.licensed.begin(),state.licensed.end(),tokens_.begin()+row*stride);
-                }
-                packed_pending_=false;
-                pending_count_=lanes.size();
-                (void)started;
-                return {std::span(tokens_).first(lanes.size()*stride),std::span(counts_).first(lanes.size()),stride};
+            if(!st.mtp || st.draft || st.options.speculative.draft_tokens!=4 ||
+               !st.active || st.pending || st.prefill_pending || st.capture_logits ||
+               st.selection.answer_only() || st.host_config.temperature>0 ||
+               budgets[i].forced_token>=0 || budgets[i].generated_tokens_remaining<=5 ||
+               st.limit-st.frontier<=5 || !st.decoder.can_pack_tp2_mtp4()){
+                eligible=false;break;
             }
+            decoders[i]=&st.decoder;anchors[i]=st.anchor;
+        }
+        if(eligible && TextDecoder::can_verify_tp2_mtp4_batch(decoders,lanes.size())){
+            const auto started=Clock::now();
+            for(std::size_t i=0;i<lanes.size();++i)lanes_[lanes[i]]->decode_begin=started;
+            const auto results=TextDecoder::verify_tp2_mtp4_batch(decoders,lanes.size(),anchors);
+            const auto finished=Clock::now();
+            const auto share=std::chrono::duration_cast<Clock::duration>((finished-started)/static_cast<int>(lanes.size()));
+            for(std::size_t row=0;row<lanes.size();++row){
+                auto& state=*lanes_[lanes[row]];
+                state.pending_drafts=4;
+                state.accept(results[row].proposals,results[row].targets);
+                state.complete_decode();
+                state.proposal_elapsed=share;
+                pending_lanes_[row]=lanes[row];
+                counts_[row]=state.licensed.size();
+                std::copy(state.licensed.begin(),state.licensed.end(),tokens_.begin()+row*stride);
+            }
+            packed_pending_=false;
+            tp2_mtp4_pending_=true;
+            pending_count_=lanes.size();
+            return {std::span(tokens_).first(lanes.size()*stride),std::span(counts_).first(lanes.size()),stride};
         }
     }
-    concat_pending_=false;
 
     for(std::size_t row=0;row<lanes.size();++row){
         auto& state=*lanes_.at(lanes[row]);
@@ -980,32 +966,42 @@ void Program::resolve_pending_batch(std::span<const std::uint32_t> lanes,std::sp
         pending_count_=0;
         return;
     }
-    if(concat_pending_){
+    if(tp2_mtp4_pending_){
+        tp2_mtp4_pending_=false;
+        const auto start=Clock::now();
+        std::array<TextDecoder*,8> active_decoders{};
+        std::array<int,8> active_counts{};
+        std::array<TextDecoder::VerifierAlignment,8> active_align{};
+        int active_n=0;
+        try{
+            for(std::size_t row=0;row<lanes.size();++row){
+                auto& state=*lanes_[lanes[row]];
+                state.decode_begin=Clock::now()-state.proposal_elapsed;
+                if(cancelled[row])continue;
+                active_decoders[active_n]=&state.decoder;
+                active_counts[active_n]=accepted[row];
+                active_align[active_n]={std::span(state.licensed).first(accepted[row]),!terminal[row],false};
+                ++active_n;
+            }
+            if(active_n>0)TextDecoder::commit_tp2_mtp4_batch(active_decoders,active_n,active_counts,active_align);
+            lanes_[lanes[0]]->decoder.synchronize();
+        }catch(...){
+            lanes_[lanes[0]]->decoder.synchronize();
+            throw;
+        }
+        const auto end=Clock::now();
+        const auto share=(end-start)/std::max(1,static_cast<int>(lanes.size()));
         for(std::size_t row=0;row<lanes.size();++row){
             auto& state=*lanes_[lanes[row]];
-            state.decode_begin=Clock::now()-state.proposal_elapsed;
-            if(cancelled[row] || accepted[row]==0){
-                // Target KV/GDN candidate records for 1 token: commit nothing and reset frontier by abort?
-                // Simplest: commit(0) is invalid; roll back candidate by re-committing 0 tokens via finish_round + abort if cancelled,
-                // or commit token but discard if cancelled. Since terminal==0 and accepted==0 only happens on cancel/output error,
-                // commit(1) then drop output if cancelled keeps internal KV/GDN consistent before lane reset on abort/reuse.
-                state.decoder.commit_eager(1);
-                state.decoder.synchronize();
-                if(cancelled[row]){state.finish_round(0,false);abort_lane(lanes[row]);}
-                else{state.decoder.synchronize();state.finish_commit(1,true,false);}
+            if(cancelled[row]){
+                state.finish_round(0,false);
+                abort_lane(lanes[row]);
             }else{
-                state.decoder.commit_eager(1);
-                if(state.mtp && !terminal[row]){
-                    const std::array<std::int32_t,1> tok{state.licensed[0]};
-                    // After commit(1), target frontier_ advanced by 1 and last_main_width_ must equal 1 and mtp_frontier_ == old_frontier.
-                    // TextDecoder::commit does not change last_main_width_; verify prefill_mtp contract below.
-                    state.decoder.realign_mtp_after_step(tok.data());
-                }
-                state.finish_commit(accepted[row],terminal[row],false);
+                state.decode_begin=end-share-state.proposal_elapsed;
+                state.finish_commit(accepted[row],terminal[row],true);
             }
         }
         pending_count_=0;
-        concat_pending_=false;
         return;
     }
     for(std::size_t row=0;row<lanes.size();++row){
