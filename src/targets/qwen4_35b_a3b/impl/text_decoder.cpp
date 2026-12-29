@@ -2821,7 +2821,11 @@ public:
             }
             // Reduce each lane's MoE branch partials across rank 0/1. Order on
             // rank streams is identical because we loop lanes in outer order.
-            for(int i=0;i<count;++i){
+            // Match main_body: sum_hc=hcx is true here, so layers 1..39 leave
+            // MoE branch rank-partial and hcx_mix reduces peer branch internally.
+            // Only layer 0 (which uses gated_residual_add_w16 afterwards) needs
+            // an explicit TP2 allreduce of the MoE branch.
+            if(layer==0)for(int i=0;i<count;++i){
                 std::array<Tensor,2> partial,staging;
                 for(int r=0;r<2;++r){
                     partial[r]=matrix(lanes[i]->rank_[r].b.branch,2048,width);
